@@ -173,12 +173,17 @@ def sim_fit_multi_fits(
         primary_result["fit_specs"] = fit_specs_use
         return primary_result if return_data else primary_result
 
-    if primary_result.get("fit_rr") is None:
-        # No Rubin data: no Roman+Rubin fit, so no fits/LRT on Rubin's
-        # contribution for this event.
-        primary_result["multi_fit_status"] = "skipped_no_rubin_data"
+    # Without Rubin data there is no Roman+Rubin fit, but the event is kept:
+    # its Roman-only fits and LRT are still run, so that the Roman-only and
+    # Roman+Rubin samples contain the same events. For such an event the
+    # Roman+Rubin result equals the Roman-only one (has_rubin_fit=False).
+    has_rubin_fit = primary_result.get("fit_rr") is not None
+    has_roman_fit = primary_result.get("fit_roman") is not None
+
+    if not has_rubin_fit and not has_roman_fit:
+        primary_result["multi_fit_status"] = "skipped_no_fit"
         primary_result["multi_fit_reason"] = (
-            "no Rubin data: the Roman+Rubin fit was not run"
+            "neither a Roman+Rubin nor a Roman-only primary fit"
         )
         primary_result["fit_specs"] = fit_specs_use
         return primary_result
@@ -229,9 +234,9 @@ def sim_fit_multi_fits(
         primary_fit_key: _fit_entry_from_objects(
             fit_key=primary_fit_key,
             spec=primary_spec,
-            fit_rr=primary_result["fit_rr"],
+            fit_rr=primary_result.get("fit_rr", None),
             event_fit_rr=None,
-            pyLIMAmodel_rr=primary_result["pyLIMAmodel_rr"],
+            pyLIMAmodel_rr=primary_result.get("pyLIMAmodel_rr", None),
             fit_roman=primary_result.get("fit_roman", None),
             event_fit_roman=None,
             pyLIMAmodel_roman=primary_result.get("pyLIMAmodel_roman", None),
@@ -329,25 +334,40 @@ def sim_fit_multi_fits(
     # ------------------------------------------------------------------
     # 6. LRT if requested.
     # ------------------------------------------------------------------
+    #    Roman+Rubin LRT (historical columns) when there is a Roman+Rubin
+    #    fit; Roman-only LRT on the Roman-only fits of the same specs.
     _multi_timer.start("lrt")
     lrt_results = None
+    lrt_results_roman = None
 
     if lrt_config is not None:
         if not isinstance(lrt_config, dict):
             raise TypeError("lrt_config debe ser un diccionario o None.")
 
-        lrt_results = compute_lrt_from_multi_fits(
-            multi_fit_results,
-            null_key=lrt_config.get("null", "H0"),
-            alternative_key=lrt_config.get("alternative", "H1"),
-            delta_k=lrt_config.get("delta_k", None),
-        )
+        lrt_kwargs = {
+            "null_key": lrt_config.get("null", "H0"),
+            "alternative_key": lrt_config.get("alternative", "H1"),
+            "delta_k": lrt_config.get("delta_k", None),
+        }
 
-        lrt_results = add_oracle_lrt_to_results(
-            lrt_results,
-            true_generator_stats=true_generator_stats,
-            multi_fit_results=multi_fit_results,
-        )
+        if has_rubin_fit:
+            lrt_results = compute_lrt_from_multi_fits(
+                multi_fit_results,
+                **lrt_kwargs,
+            )
+
+            lrt_results = add_oracle_lrt_to_results(
+                lrt_results,
+                true_generator_stats=true_generator_stats,
+                multi_fit_results=multi_fit_results,
+            )
+
+        if use_roman:
+            lrt_results_roman = compute_lrt_from_multi_fits(
+                multi_fit_results,
+                stats_key="likelihood_stats_roman",
+                **lrt_kwargs,
+            )
 
     _multi_timer.stop("lrt")
 
@@ -372,6 +392,8 @@ def sim_fit_multi_fits(
             "truth_parallax": bool(truth_parallax),
             "use_roman": bool(use_roman),
             "use_rubin": bool(use_rubin),
+            "has_rubin_fit": bool(has_rubin_fit),
+            "has_roman_fit": bool(has_roman_fit),
             "catalog_mode": catalog_mode,
             "apply_photometric_filter": bool(apply_photometric_filter),
             "apply_detection_criteria": bool(apply_detection_criteria),
@@ -405,6 +427,7 @@ def sim_fit_multi_fits(
             lrt_results=lrt_results,
             nset_str=nset_str,
             extra_metadata=extra_metadata,
+            lrt_results_roman=lrt_results_roman,
         )
         _multi_timer.stop("multifit_summary_save")
 
@@ -447,6 +470,8 @@ def sim_fit_multi_fits(
         "multi_fit_results": multi_fit_results,
         "true_generator_likelihood_stats": true_generator_stats,
         "lrt_results": lrt_results,
+        "lrt_results_roman": lrt_results_roman,
+        "has_rubin_fit": bool(has_rubin_fit),
         "multi_fit_summary_path": (
             str(multi_fit_summary_path)
             if multi_fit_summary_path is not None

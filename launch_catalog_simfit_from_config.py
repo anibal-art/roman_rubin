@@ -396,11 +396,43 @@ def build_simfit_kwargs(
                 "roman_saturation_mag",
                 None,
             ),
+
+        # Several named fits on the same simulated data (e.g. H0/H1) and
+        # their LRT: when "specs" is given the event runs through
+        # sim_fit_multi_fits instead of sim_fit.
+        "fit_specs":
+            fit.get(
+                "specs",
+                None,
+            ),
+
+        "primary_fit":
+            fit.get(
+                "primary",
+                None,
+            ),
+
+        "lrt_config":
+            fit.get(
+                "lrt",
+                None,
+            ),
     }
 
     for key, value in optional.items():
         if value is not None:
             kwargs[key] = value
+
+    if (
+        "fit_specs" not in kwargs
+        and (
+            "primary_fit" in kwargs
+            or "lrt_config" in kwargs
+        )
+    ):
+        raise ValueError(
+            "fit.primary and fit.lrt require fit.specs."
+        )
 
     if (
         not kwargs["use_roman"]
@@ -728,6 +760,18 @@ def main():
 
     from functions_roman_rubin import (
         sim_fit,
+        sim_fit_multi_fits,
+    )
+
+    run_event = (
+        sim_fit_multi_fits
+        if "fit_specs" in simfit_kwargs
+        else sim_fit
+    )
+
+    print(
+        "event runner       =",
+        run_event.__name__,
     )
 
     algo = str(
@@ -794,7 +838,7 @@ def main():
 
         print("=" * 80)
 
-        sim_fit(
+        run_event(
             i=seed,
             system_type=population,
             model=simulation_model,

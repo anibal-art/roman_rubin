@@ -213,6 +213,7 @@ def compute_lrt_from_multi_fits(
     null_key="H0",
     alternative_key="H1",
     delta_k=None,
+    stats_key="likelihood_stats",
 ):
     """
     Compute LRT from chi2 differences:
@@ -221,6 +222,11 @@ def compute_lrt_from_multi_fits(
 
     This is equivalent to 2(logL_H1-logL_H0) for Gaussian errors when
     logL=-0.5*chi2 up to the same additive constant for both models.
+
+    ``stats_key`` selects the data set of the two fits:
+    "likelihood_stats" (Roman+Rubin) or "likelihood_stats_roman"
+    (Roman-only). p_value_LRT is the asymptotic chi2 reference only; the
+    detection threshold must come from null (H0-generated) simulations.
     """
 
     import numpy as _np
@@ -251,6 +257,7 @@ def compute_lrt_from_multi_fits(
         "delta_k": _np.nan,
         "p_value_LRT": _np.nan,
         "same_n_data_H0_H1": False,
+        "stats_key": stats_key,
         "likelihood_definition": "LRT=chi2_H0-chi2_H1",
         "error": "",
     }
@@ -267,11 +274,18 @@ def compute_lrt_from_multi_fits(
             )
             return out
 
-        h0 = h0_entry["likelihood_stats"]
-        h1 = h1_entry["likelihood_stats"]
+        h0 = h0_entry[stats_key]
+        h1 = h1_entry[stats_key]
 
         chi2_H0 = float(h0["chi2"])
         chi2_H1 = float(h1["chi2"])
+
+        if not (_np.isfinite(chi2_H0) and _np.isfinite(chi2_H1)):
+            out["error"] = (
+                f"Non-finite {stats_key} chi2: "
+                f"{null_key}={chi2_H0}, {alternative_key}={chi2_H1}"
+            )
+            return out
 
         logL_H0 = -0.5 * chi2_H0
         logL_H1 = -0.5 * chi2_H1

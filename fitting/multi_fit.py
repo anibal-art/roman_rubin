@@ -153,24 +153,53 @@ def _fit_entry_from_objects(
     event_fit_roman=None,
     pyLIMAmodel_roman=None,
 ):
-    """Build a standard multi-fit result entry from fit objects."""
+    """
+    Build a standard multi-fit result entry from fit objects.
 
-    best_model = _model_vector_from_fit_object(fit_rr)
+    ``likelihood_stats`` is the Roman+Rubin fit and
+    ``likelihood_stats_roman`` the Roman-only fit of the same spec. Without
+    Rubin data only the Roman-only fit exists: the Roman+Rubin fields are
+    then empty and ``has_rr_fit`` is False.
+    """
 
-    likelihood_stats = compute_pylima_photometric_likelihood_stats(
-        pyLIMAmodel_rr,
-        best_model,
-    )
+    if fit_rr is None and fit_roman is None:
+        raise ValueError(
+            f"{fit_key}: neither a Roman+Rubin nor a Roman-only fit."
+        )
+
+    reference_fit = fit_rr if fit_rr is not None else fit_roman
+
+    if fit_rr is not None:
+        best_model = _model_vector_from_fit_object(fit_rr)
+        likelihood_stats = compute_pylima_photometric_likelihood_stats(
+            pyLIMAmodel_rr,
+            best_model,
+        )
+    else:
+        best_model = None
+        likelihood_stats = _empty_likelihood_stats()
+        likelihood_stats["error"] = "no Roman+Rubin fit (no Rubin data)"
+
+    if fit_roman is not None:
+        best_model_roman = _model_vector_from_fit_object(fit_roman)
+        likelihood_stats_roman = compute_pylima_photometric_likelihood_stats(
+            pyLIMAmodel_roman,
+            best_model_roman,
+        )
+    else:
+        best_model_roman = None
+        likelihood_stats_roman = _empty_likelihood_stats()
+        likelihood_stats_roman["error"] = "no Roman-only fit"
 
     optimizer_diagnostics = {
         str(key): value
-        for key, value in fit_rr.fit_results.items()
+        for key, value in reference_fit.fit_results.items()
         if str(key).startswith("optimizer_")
     }
 
     fit_timings = {
         str(key): value
-        for key, value in fit_rr.fit_results.items()
+        for key, value in reference_fit.fit_results.items()
         if str(key).startswith("timing_")
     }
 
@@ -183,12 +212,23 @@ def _fit_entry_from_objects(
         "fit_bounds": spec.get("bounds", None),
         "fit_defaults": spec.get("defaults", None),
         "initial_guess": spec.get("initial_guess", None),
-        "initial_guess_source": fit_rr.fit_results.get("initial_guess_source", None),
-        "initial_guess_parameter_order": fit_rr.fit_results.get("initial_guess_parameter_order", None),
-        "initial_guess_values": fit_rr.fit_results.get("initial_guess_values", None),
-        "fit_coordinates": fit_rr.fit_results.get("fit_coordinates", None),
-        "flux_method": fit_rr.fit_results.get("flux_method", None),
-        "best_model_physical": fit_rr.fit_results.get("best_model_physical", None),
+        "initial_guess_source": reference_fit.fit_results.get("initial_guess_source", None),
+        "initial_guess_parameter_order": reference_fit.fit_results.get("initial_guess_parameter_order", None),
+        "initial_guess_values": reference_fit.fit_results.get("initial_guess_values", None),
+        "fit_coordinates": reference_fit.fit_results.get("fit_coordinates", None),
+        "flux_method": reference_fit.fit_results.get("flux_method", None),
+        "best_model_physical": (
+            fit_rr.fit_results.get("best_model_physical", None)
+            if fit_rr is not None
+            else None
+        ),
+        "best_model_physical_roman": (
+            fit_roman.fit_results.get("best_model_physical", None)
+            if fit_roman is not None
+            else None
+        ),
+        "has_rr_fit": fit_rr is not None,
+        "has_roman_fit": fit_roman is not None,
         "timings": fit_timings,
         "optimizer_diagnostics": optimizer_diagnostics,
         "fit_rr": fit_rr,
@@ -198,7 +238,9 @@ def _fit_entry_from_objects(
         "event_fit_roman": event_fit_roman,
         "pyLIMAmodel_roman": pyLIMAmodel_roman,
         "best_model": best_model,
+        "best_model_roman": best_model_roman,
         "likelihood_stats": likelihood_stats,
+        "likelihood_stats_roman": likelihood_stats_roman,
     }
 
 
@@ -224,7 +266,11 @@ def _fit_entry_error(fit_key, spec, error):
         "event_fit_roman": None,
         "pyLIMAmodel_roman": None,
         "best_model": None,
+        "best_model_roman": None,
         "likelihood_stats": _empty_likelihood_stats(),
+        "likelihood_stats_roman": _empty_likelihood_stats(),
+        "has_rr_fit": False,
+        "has_roman_fit": False,
         "error": repr(error),
         "traceback": traceback.format_exc(),
     }
@@ -237,8 +283,15 @@ def flatten_multi_fit_results_for_parquet(
     true_generator_stats=None,
     lrt_results=None,
     extra_metadata=None,
+    lrt_results_roman=None,
 ):
-    """Flatten multi-fit output into a single-row parquet-friendly dict."""
+    """
+    Flatten multi-fit output into a single-row parquet-friendly dict.
+
+    ``lrt_results`` is the Roman+Rubin LRT (historical columns: LRT,
+    p_value_LRT, lrt_*); ``lrt_results_roman`` the Roman-only LRT
+    (LRT_roman, p_value_LRT_roman, lrt_roman_*).
+    """
 
     record = {
         "Source": int(i),
@@ -264,11 +317,20 @@ def flatten_multi_fit_results_for_parquet(
             entry.get("initial_guess_values", None)
         )
 
-        stats_payload = entry.get("likelihood_stats", {})
-        for key, value in stats_payload.items():
-            if key in {"traceback"}:
-                continue
-            record[f"{prefix}_{key}"] = value
+        record[f"{prefix}_has_rr_fit"] = bool(entry.get("has_rr_fit", False))
+        record[f"{prefix}_has_roman_fit"] = bool(entry.get("has_roman_fit", False))
+
+        # Roman+Rubin statistics keep the historical column names; the
+        # Roman-only statistics of the same spec use the "<key>_roman_" prefix.
+        for stats_name, stats_prefix in (
+            ("likelihood_stats", f"{prefix}_"),
+            ("likelihood_stats_roman", f"{prefix}_roman_"),
+        ):
+            stats_payload = entry.get(stats_name, {})
+            for key, value in stats_payload.items():
+                if key in {"traceback"}:
+                    continue
+                record[f"{stats_prefix}{key}"] = value
 
         timing_payload = entry.get(
             "timings",
@@ -287,12 +349,17 @@ def flatten_multi_fit_results_for_parquet(
         for key, value in optimizer_payload.items():
             record[f"{prefix}_{key}"] = value
 
-        if entry.get("best_model") is not None:
-            try:
-                best_model = np.asarray(entry.get("best_model"), dtype=float)
-                record[f"{prefix}_best_model"] = repr(best_model.tolist())
-            except Exception:
-                pass
+        for model_name, model_column in (
+            ("best_model", f"{prefix}_best_model"),
+            ("best_model_roman", f"{prefix}_roman_best_model"),
+            ("best_model_physical_roman", f"{prefix}_roman_best_model_physical"),
+        ):
+            if entry.get(model_name) is not None:
+                try:
+                    vector = np.asarray(entry.get(model_name), dtype=float)
+                    record[model_column] = repr(vector.tolist())
+                except Exception:
+                    pass
 
         if entry.get("best_model_physical") is not None:
             record[f"{prefix}_fit_coordinates"] = entry.get("fit_coordinates")
@@ -334,6 +401,16 @@ def flatten_multi_fit_results_for_parquet(
             if key in lrt_results:
                 record[key] = lrt_results[key]
 
+    if lrt_results_roman is not None:
+        for key, value in lrt_results_roman.items():
+            if key in {"traceback"}:
+                continue
+            record[f"lrt_roman_{key}"] = value
+
+        for key in ["LRT", "delta_k", "p_value_LRT"]:
+            if key in lrt_results_roman:
+                record[f"{key}_roman"] = lrt_results_roman[key]
+
     return record
 
 
@@ -346,6 +423,7 @@ def save_multi_fit_summary_parquet(
     lrt_results=None,
     nset_str="manual",
     extra_metadata=None,
+    lrt_results_roman=None,
 ):
     """Save one multi-fit summary parquet for this simulated event."""
 
@@ -362,6 +440,7 @@ def save_multi_fit_summary_parquet(
         true_generator_stats=true_generator_stats,
         lrt_results=lrt_results,
         extra_metadata=extra_metadata,
+        lrt_results_roman=lrt_results_roman,
     )
 
     pd.DataFrame([record]).to_parquet(

@@ -1,0 +1,53 @@
+{
+  "_description": "Parallax LRT, Roman-only vs Roman+Rubin, on the same simulated events. Every event gets H1 and H0 fits on the Roman+Rubin data and on the Roman-only data (LRT and LRT_roman columns of multi_fit/*.parquet). For the null calibration copy this file with simulation.truth_parallax=false and another output.run_name.",
+
+  "input": {
+    "event_catalog": "${RR_EVENT_CATALOG}"
+  },
+
+  "selection": {
+    "population": "FFP",
+    "simulate_amax": true,
+    "population_row_start": 0,
+    "max_events": 200
+  },
+
+  "models": {
+    "FFP": "FSPL",
+    "BH": "PSPL"
+  },
+
+  "paths": {
+    "rubin_sim_data_dir": "${RUBIN_SIM_DATA_DIR}",
+    "rubin_throughputs_dir": "${RUBIN_THROUGHPUTS_DIR}",
+    "rubin_opsim_db_path": "${RUBIN_OPSIM_DB_PATH}",
+    "roman_ephemerides": "${ROMAN_EPHEMERIDES}"
+  },
+
+  "observing": {
+    "use_roman": true,
+    "use_rubin": true
+  },
+
+  "simulation": {
+    "truth_parallax": true,
+    "rubin_pointing_mode": "source",
+    "apply_detection_criteria": true,
+    "apply_photometric_filter": true
+  },
+
+  "fit": {
+    "algorithm": "TRF",
+    "specs": {
+      "H1": {"parallax": true, "initial_guess": "truth"},
+      "H0": {"parallax": false, "initial_guess": "truth"}
+    },
+    "primary": "H1",
+    "lrt": {"null": "H0", "alternative": "H1", "delta_k": 2}
+  },
+
+  "output": {
+    "root_dir": "./runs",
+    "run_name": "lrt_roman_vs_roman_rubin_pilot_H1"
+  }
+}

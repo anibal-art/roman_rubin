@@ -328,12 +328,14 @@ def run_multiple_named_fits(
                 flux_method=flux_method_use,
             )
 
-            validate_event_coordinates(
-                pyLIMAmodel_rr,
-                event_ra,
-                event_dec,
-                label=f"{fit_key} Rubin+Roman/Rubin fit",
-            )
+            # Without Rubin data there is no Roman+Rubin fit.
+            if pyLIMAmodel_rr is not None:
+                validate_event_coordinates(
+                    pyLIMAmodel_rr,
+                    event_ra,
+                    event_dec,
+                    label=f"{fit_key} Rubin+Roman/Rubin fit",
+                )
 
             if pyLIMAmodel_roman is not None:
                 validate_event_coordinates(
