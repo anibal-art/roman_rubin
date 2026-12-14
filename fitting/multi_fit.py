@@ -42,6 +42,15 @@ def normalize_fit_specs(
     (see fitting.fit_coordinates), and "flux_method": None/"fit" or
     "bounded_profile" (see fitting.flux_profile).
 
+    Optional per-fit keys "restart_from" (another fit key) and
+    "restart_fill" (dict): the fit is run again starting from the best-fit
+    values of "restart_from", completed with "restart_fill" for the
+    parameters that fit does not have, and for every data set the lower
+    chi2 is kept (see run_multiple_named_fits). With
+    {"restart_from": "H0", "restart_fill": {"piEN": 0, "piEE": 0}} the
+    parallax fit H1 also starts from the H0 solution, so chi2_H1 <= chi2_H0
+    whenever that solution is inside the H1 bounds.
+
     list/tuple:
         [
           {"key": "H0", "model": "FSPL", "parallax": False},
@@ -63,6 +72,8 @@ def normalize_fit_specs(
                 "initial_guess": initial_guess,
                 "coordinates": None,
                 "flux_method": None,
+                "restart_from": None,
+                "restart_fill": None,
             }
         })
 
@@ -90,10 +101,14 @@ def normalize_fit_specs(
                 "initial_guess": spec.get("initial_guess", initial_guess),
                 "coordinates": spec.get("coordinates", None),
                 "flux_method": spec.get("flux_method", None),
+                "restart_from": spec.get("restart_from", None),
+                "restart_fill": spec.get("restart_fill", None),
             }
 
         if len(out) == 0:
             raise ValueError("fit_specs no puede estar vacío.")
+
+        _validate_restart_specs(out)
 
         return out
 
@@ -124,14 +139,130 @@ def normalize_fit_specs(
                 "initial_guess": spec.get("initial_guess", initial_guess),
                 "coordinates": spec.get("coordinates", None),
                 "flux_method": spec.get("flux_method", None),
+                "restart_from": spec.get("restart_from", None),
+                "restart_fill": spec.get("restart_fill", None),
             }
 
         if len(out) == 0:
             raise ValueError("fit_specs no puede estar vacío.")
 
+        _validate_restart_specs(out)
+
         return out
 
     raise TypeError("fit_specs debe ser None, dict, list o tuple.")
+
+
+def _validate_restart_specs(specs):
+    """restart_from must name another fit; restart_fill must be a dict."""
+    for key, spec in specs.items():
+        source = spec.get("restart_from", None)
+        fill = spec.get("restart_fill", None)
+
+        if source is None:
+            if fill is not None:
+                raise ValueError(f"{key}: restart_fill requires restart_from.")
+            continue
+
+        if source == key or source not in specs:
+            raise ValueError(
+                f"{key}: restart_from={source!r} must be another fit key "
+                f"({list(specs)})."
+            )
+
+        if fill is not None and not isinstance(fill, dict):
+            raise TypeError(f"{key}: restart_fill must be a dict.")
+
+
+def restart_guess_from_entry(source_entry, restart_fill=None):
+    """
+    Explicit initial guess {name: value} from the physical best-fit values
+    of a finished fit (Roman+Rubin if available, otherwise Roman-only),
+    completed or overridden by ``restart_fill``. Flux values are included
+    but ignored by the guess resolver, which only takes the fit parameters.
+    """
+    for values_key, names_key in (
+        ("best_model_physical", "physical_parameter_names"),
+        ("best_model_physical_roman", "physical_parameter_names_roman"),
+    ):
+        values = source_entry.get(values_key, None)
+        names = source_entry.get(names_key, None)
+
+        if values is not None and names is not None:
+            guess = {
+                str(name): float(value)
+                for name, value in zip(names, np.asarray(values, dtype=float))
+            }
+            guess.update(
+                {str(k): float(v) for k, v in (restart_fill or {}).items()}
+            )
+            return guess
+
+    raise ValueError(
+        f"{source_entry.get('fit_key', '?')}: no physical best-fit values "
+        "to restart from."
+    )
+
+
+def _finite_chi2(stats):
+    try:
+        value = float((stats or {}).get("chi2", np.nan))
+    except (TypeError, ValueError):
+        return np.nan
+    return value
+
+
+def merge_restart_entry(entry, restart_entry):
+    """
+    For each data set (Roman+Rubin, Roman-only) keep the fit, original or
+    restart, with the lower chi2. The other fields of the entry (optimizer
+    diagnostics, initial guess) stay those of the original fit; restart_*
+    fields record the restart chi2 and which data sets used it.
+    """
+    out = dict(entry)
+
+    for stats_key, fit_fields, tag in (
+        (
+            "likelihood_stats",
+            ("best_model", "best_model_physical", "physical_parameter_names"),
+            "rr",
+        ),
+        (
+            "likelihood_stats_roman",
+            (
+                "best_model_roman",
+                "best_model_physical_roman",
+                "physical_parameter_names_roman",
+            ),
+            "roman",
+        ),
+    ):
+        chi2_original = _finite_chi2(entry.get(stats_key))
+        chi2_restart = _finite_chi2(restart_entry.get(stats_key))
+
+        use_restart = bool(
+            np.isfinite(chi2_restart)
+            and (
+                not np.isfinite(chi2_original)
+                or chi2_restart < chi2_original
+            )
+        )
+
+        out[f"restart_chi2_original_{tag}"] = chi2_original
+        out[f"restart_chi2_{tag}"] = chi2_restart
+        out[f"restart_used_{tag}"] = use_restart
+
+        if use_restart:
+            out[stats_key] = restart_entry.get(stats_key)
+            for field in fit_fields:
+                out[field] = restart_entry.get(field, None)
+
+    out["restart_from"] = entry.get("restart_from", None)
+    out["restart_initial_guess_values"] = restart_entry.get(
+        "initial_guess_values", None
+    )
+
+    return out
 
 
 def _model_vector_from_fit_object(fit_rr):
@@ -227,6 +358,17 @@ def _fit_entry_from_objects(
             if fit_roman is not None
             else None
         ),
+        "physical_parameter_names": (
+            fit_rr.fit_results.get("physical_parameter_names", None)
+            if fit_rr is not None
+            else None
+        ),
+        "physical_parameter_names_roman": (
+            fit_roman.fit_results.get("physical_parameter_names", None)
+            if fit_roman is not None
+            else None
+        ),
+        "restart_from": spec.get("restart_from", None),
         "has_rr_fit": fit_rr is not None,
         "has_roman_fit": fit_roman is not None,
         "timings": fit_timings,
@@ -316,6 +458,15 @@ def flatten_multi_fit_results_for_parquet(
         record[f"{prefix}_initial_guess_values"] = repr(
             entry.get("initial_guess_values", None)
         )
+
+        # Restart diagnostics (see merge_restart_entry).
+        for key, value in entry.items():
+            if str(key).startswith("restart_"):
+                record[f"{prefix}_{key}"] = (
+                    repr(value)
+                    if isinstance(value, (list, tuple, dict, np.ndarray))
+                    else value
+                )
 
         record[f"{prefix}_has_rr_fit"] = bool(entry.get("has_rr_fit", False))
         record[f"{prefix}_has_roman_fit"] = bool(entry.get("has_roman_fit", False))

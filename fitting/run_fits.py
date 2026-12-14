@@ -11,6 +11,8 @@ from fitting.fit_inputs import validate_event_coordinates
 from fitting.likelihood import true_photometric_chi2_for_telescope
 from fitting.multi_fit import _fit_entry_error
 from fitting.multi_fit import _fit_entry_from_objects
+from fitting.multi_fit import merge_restart_entry
+from fitting.multi_fit import restart_guess_from_entry
 from pathlib import Path
 
 
@@ -264,34 +266,24 @@ def run_multiple_named_fits(
 
     Path(path_to_save_fit).mkdir(parents=True, exist_ok=True)
 
-    for k, (fit_key, spec) in enumerate(fit_specs.items()):
-
-        if fit_key in results:
-            print(f"[multi-fit] {fit_key} already exists; skipping refit.")
-            continue
-
-        fit_model_use = spec.get("model", None)
-        fit_parallax_use = spec.get("parallax", None)
-        fit_defaults_use = spec.get("defaults", None)
-        fit_bounds_use = spec.get("bounds", None)
-        initial_guess_use = spec.get("initial_guess", None)
-        fit_coordinates_use = spec.get("coordinates", None)
-        flux_method_use = spec.get("flux_method", None)
-
-        if random_state_base is None:
-            random_state = None
-        else:
-            random_state = int(random_state_base) + 1000 * (k + 1)
-
+    def _run_named_fit(
+        fit_key,
+        spec,
+        random_state,
+        initial_guess,
+        save_dir,
+        label,
+    ):
+        """One named fit (Roman+Rubin and Roman-only) -> standard entry."""
         print("=" * 80)
-        print(f"[multi-fit] START {fit_key}: {spec.get('label', fit_key)}")
+        print(f"[multi-fit] START {label}")
         print(
-            f"[multi-fit] model={fit_model_use}, "
-            f"parallax={fit_parallax_use}, "
+            f"[multi-fit] model={spec.get('model', None)}, "
+            f"parallax={spec.get('parallax', None)}, "
             f"random_state={random_state}, "
-            f"initial_guess={initial_guess_use!r}, "
-            f"coordinates={fit_coordinates_use!r}, "
-            f"flux_method={flux_method_use!r}"
+            f"initial_guess={initial_guess!r}, "
+            f"coordinates={spec.get('coordinates', None)!r}, "
+            f"flux_method={spec.get('flux_method', None)!r}"
         )
         print("=" * 80)
 
@@ -306,7 +298,7 @@ def run_multiple_named_fits(
             ) = run_all_fits(
                 Source,
                 pyLIMA_parameters,
-                path_to_save_fit,
+                str(save_dir),
                 path_ephemerides,
                 model,
                 algo,
@@ -315,17 +307,17 @@ def run_multiple_named_fits(
                 lc_to_fit,
                 use_roman=use_roman,
                 use_rubin=use_rubin,
-                fit_model=fit_model_use,
-                fit_parallax=fit_parallax_use,
-                fit_defaults=fit_defaults_use,
-                fit_bounds=fit_bounds_use,
-                initial_guess=initial_guess_use,
+                fit_model=spec.get("model", None),
+                fit_parallax=spec.get("parallax", None),
+                fit_defaults=spec.get("defaults", None),
+                fit_bounds=spec.get("bounds", None),
+                initial_guess=initial_guess,
                 optimizer_options=optimizer_options,
                 event_ra=event_ra,
                 event_dec=event_dec,
                 random_state=random_state,
-                fit_coordinates=fit_coordinates_use,
-                flux_method=flux_method_use,
+                fit_coordinates=spec.get("coordinates", None),
+                flux_method=spec.get("flux_method", None),
             )
 
             # Without Rubin data there is no Roman+Rubin fit.
@@ -345,7 +337,7 @@ def run_multiple_named_fits(
                     label=f"{fit_key} Roman-only fit",
                 )
 
-            results[fit_key] = _fit_entry_from_objects(
+            return _fit_entry_from_objects(
                 fit_key=fit_key,
                 spec=spec,
                 fit_rr=fit_rr,
@@ -358,13 +350,90 @@ def run_multiple_named_fits(
 
         except Exception as error:
             print(
-                f"[multi-fit] ERROR in {fit_key}: {repr(error)}",
+                f"[multi-fit] ERROR in {label}: {repr(error)}",
                 flush=True,
             )
-            results[fit_key] = _fit_entry_error(
+            return _fit_entry_error(
                 fit_key=fit_key,
                 spec=spec,
                 error=error,
             )
+
+    def _random_state(k, offset=0):
+        if random_state_base is None:
+            return None
+        return int(random_state_base) + 1000 * (k + 1) + offset
+
+    for k, (fit_key, spec) in enumerate(fit_specs.items()):
+
+        if fit_key in results:
+            print(f"[multi-fit] {fit_key} already exists; skipping refit.")
+            continue
+
+        results[fit_key] = _run_named_fit(
+            fit_key,
+            spec,
+            random_state=_random_state(k),
+            initial_guess=spec.get("initial_guess", None),
+            save_dir=path_to_save_fit,
+            label=f"{fit_key}: {spec.get('label', fit_key)}",
+        )
+
+    # Restarts (spec keys restart_from / restart_fill): the fit is run again
+    # from the best-fit values of restart_from and, per data set, the lower
+    # chi2 is kept. Restart fits are saved in a subfolder so they do not
+    # overwrite the files of the original fit. Primary fits from sim_fit are
+    # restarted too.
+    for k, (fit_key, spec) in enumerate(fit_specs.items()):
+
+        source_key = spec.get("restart_from", None)
+
+        if source_key is None:
+            continue
+
+        entry = results.get(fit_key, None)
+        source_entry = results.get(source_key, None)
+
+        if (
+            entry is None
+            or source_entry is None
+            or entry.get("status") != "fitted"
+            or source_entry.get("status") != "fitted"
+        ):
+            print(
+                f"[multi-fit] restart of {fit_key} from {source_key} skipped: "
+                "one of the two fits is missing or failed."
+            )
+            continue
+
+        try:
+            guess = restart_guess_from_entry(
+                source_entry,
+                spec.get("restart_fill", None),
+            )
+        except Exception as error:
+            results[fit_key] = dict(entry, restart_error=repr(error))
+            continue
+
+        restart_dir = Path(path_to_save_fit) / f"restart_{fit_key}"
+        restart_dir.mkdir(parents=True, exist_ok=True)
+
+        restart_entry = _run_named_fit(
+            fit_key,
+            spec,
+            random_state=_random_state(k, offset=500),
+            initial_guess=guess,
+            save_dir=restart_dir,
+            label=f"{fit_key} restart from {source_key}",
+        )
+
+        if restart_entry.get("status") != "fitted":
+            results[fit_key] = dict(
+                entry,
+                restart_error=restart_entry.get("error", "restart failed"),
+            )
+            continue
+
+        results[fit_key] = merge_restart_entry(entry, restart_entry)
 
     return results

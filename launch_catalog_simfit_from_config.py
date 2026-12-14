@@ -179,6 +179,21 @@ def select_catalog_events(
         kind="stable",
     ).reset_index(drop=True)
 
+    # The catalogue is grouped by field. selection.shuffle_seed permutes
+    # the selected population reproducibly before population_row_start /
+    # population_row_stop / max_events, so that a run (or the chunks of a
+    # job array, sharing the seed) samples all fields.
+    shuffle_seed = selection.get(
+        "shuffle_seed",
+        None,
+    )
+
+    if shuffle_seed is not None:
+        table = table.sample(
+            frac=1.0,
+            random_state=int(shuffle_seed),
+        ).reset_index(drop=True)
+
     start = int(
         selection.get(
             "population_row_start",
